@@ -4,23 +4,48 @@ from datetime import datetime
 import requests
 from bs4 import BeautifulSoup
 import time
-import smtplib
-from email.mime.text import MIMEText
-import os
+import json
+import re
+from typing import List, Dict, Optional
 
 
-# https://chat.deepseek.com/share/6pxs71t9bsrxef9wbu
+class JobPosting:
+    def __init__(
+        self,
+        title: str,
+        link: str,
+        location: str,
+        department: str = "",
+        date_posted: str = "couldn't find",
+    ):
+        self.title = title
+        self.link = link
+        self.location = location
+        self.department = department
+        self.date_posted = date_posted
+
+    def to_dict(self):
+        return {
+            "title": self.title,
+            "link": self.link,
+            "location": self.location,
+            "department": self.department,
+            "date_posted": self.date_posted,
+        }
+
+
 class JobMonitor:
     def __init__(self):
         self.data_file = "job_tracker.csv"
+        self.jobs_file = "job_postings.json"
         self.load_data()
+        self.load_jobs()
 
     def load_data(self):
         """Load existing data or create template if file doesn't exist"""
         try:
             self.df = pd.read_csv(self.data_file)
         except FileNotFoundError:
-            # Create template DataFrame
             self.df = pd.DataFrame(
                 columns=[
                     "Company",
@@ -34,13 +59,34 @@ class JobMonitor:
                     "URL",
                     "Last_Checked",
                     "Status",
+                    "Total_Jobs_Found",
                 ]
             )
             self.save_data()
 
+    def load_jobs(self):
+        """Load job postings from JSON file"""
+        try:
+            with open(self.jobs_file, "r") as f:
+                self.job_postings = json.load(f)
+        except FileNotFoundError:
+            self.job_postings = {}
+
     def save_data(self):
         """Save data to CSV"""
         self.df.to_csv(self.data_file, index=False)
+
+    def save_jobs(self):
+        """Save job postings to JSON file"""
+        # Convert JobPosting objects to dictionaries for JSON serialization
+        serializable_jobs = {}
+        for company, jobs in self.job_postings.items():
+            serializable_jobs[company] = [
+                job.to_dict() if hasattr(job, "to_dict") else job for job in jobs
+            ]
+
+        with open(self.jobs_file, "w") as f:
+            json.dump(serializable_jobs, f, indent=2)
 
     def add_company(self, company_data):
         """Add a new company to the tracker"""
@@ -48,48 +94,188 @@ class JobMonitor:
         self.df = pd.concat([self.df, new_row], ignore_index=True)
         self.save_data()
 
+    def parse_cisco_jobs(self, html_content) -> List[JobPosting]:
+        """Parse Cisco job postings from HTML"""
+        soup = BeautifulSoup(html_content, "html.parser")
+
+        print(soup.prettify())  # Debugging line to inspect the HTML structure
+        jobs = []
+
+        # Find job rows in the table
+        job_rows = soup.find_all("tr")
+
+        for row in job_rows:
+            try:
+                # Look for job title link
+                title_cell = row.find("td", {"data-th": "Job Title"})
+                if not title_cell:
+                    continue
+
+                link_tag = title_cell.find("a")
+                if not link_tag:
+                    continue
+
+                title = link_tag.get_text(strip=True)
+                link = link_tag.get("href")
+                if link and not link.startswith("http"):
+                    link = "https://jobs.cisco.com" + link
+
+                # Get other details
+                department = ""
+                location = ""
+                date_posted = "couldn't find"
+
+                cells = row.find_all("td")
+                if len(cells) >= 2:
+                    department = cells[1].get_text(strip=True)  # Actions column
+                if len(cells) >= 4:
+                    location = cells[3].get_text(strip=True)  # Location column
+
+                # Try to find date in the title or other elements
+                date_pattern = r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2},?\s+\d{4}\b"
+                date_match = re.search(date_pattern, title, re.IGNORECASE)
+                if date_match:
+                    date_posted = date_match.group(0)
+
+                jobs.append(JobPosting(title, link, location, department, date_posted))
+
+            except Exception as e:
+                continue
+
+        return jobs[:20]  # Return first 20 jobs max
+
+    def parse_generic_jobs(self, html_content, base_url) -> List[JobPosting]:
+        """Generic parser for job sites"""
+        soup = BeautifulSoup(html_content, "html.parser")
+        print(soup.prettify())  # Debugging line to inspect the HTML structure
+        jobs = []
+
+        # Common job listing patterns
+        job_selectors = [
+            'a[href*="job"]',
+            'a[href*="career"]',
+            ".job-title",
+            ".position",
+            '[class*="job"]',
+            '[class*="position"]',
+            "li",
+            "tr",
+        ]
+
+        for selector in job_selectors:
+            elements = soup.select(selector)
+            for elem in elements[:10]:  # Limit to avoid too many false positives
+                try:
+                    link_tag = elem.find("a") if elem.name != "a" else elem
+                    if not link_tag or not link_tag.get("href"):
+                        continue
+
+                    title = link_tag.get_text(strip=True)
+                    if len(title) < 10 or len(title) > 100:  # Reasonable title length
+                        continue
+
+                    link = link_tag.get("href")
+                    if link and not link.startswith("http"):
+                        link = base_url + link
+
+                    # Skip if it's clearly not a job link
+                    if not any(
+                        keyword in title.lower()
+                        for keyword in ["intern", "job", "career", "position", "role"]
+                    ):
+                        continue
+
+                    jobs.append(
+                        JobPosting(title, link, "Not specified", "", "couldn't find")
+                    )
+
+                except Exception:
+                    continue
+
+        return list({job.title: job for job in jobs}.values())[:10]  # Remove duplicates
+
     def check_job_updates(self, company):
-        """Check for job updates (basic implementation)"""
+        """Check for job updates and extract postings"""
         url = self.df[self.df["Company"] == company]["URL"].values[0]
         if pd.isna(url) or url == "":
-            return "No URL provided"
+            return "No URL provided", []
 
         try:
-            response = requests.get(url, timeout=10)
-            soup = BeautifulSoup(response.content, "html.parser")
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+            }
+            response = requests.get(url, headers=headers, timeout=10)
+            response.raise_for_status()
 
-            print(soup.prettify())  # Debug: print the HTML content
+            # Company-specific parsers
+            if "cisco" in url.lower():
+                jobs = self.parse_cisco_jobs(response.content)
+            else:
+                jobs = self.parse_generic_jobs(response.content, url)
 
-            # This is a basic example - you'll need to customize for each site
-            # Look for common job listing indicators
-            job_keywords = ["job", "career", "position", "opening", "vacancy"]
-            text_content = soup.get_text().lower()
-
-            job_count = sum(1 for keyword in job_keywords if keyword in text_content)
+            # Store jobs
+            self.job_postings[company] = jobs
+            self.save_jobs()
 
             # Update status
-            current_status = self.df[self.df["Company"] == company]["Status"].values[0]
-            if pd.isna(current_status):
-                new_status = f"Found {job_count} potential job references"
-            else:
-                new_status = f"Updated: {job_count} references"
-
-            self.df.loc[self.df["Company"] == company, "Status"] = new_status
+            status = f"Found {len(jobs)} job postings"
+            self.df.loc[self.df["Company"] == company, "Status"] = status
+            self.df.loc[self.df["Company"] == company, "Total_Jobs_Found"] = len(jobs)
             self.df.loc[self.df["Company"] == company, "Last_Checked"] = (
                 datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             )
             self.save_data()
 
-            return new_status
+            return status, jobs
 
         except Exception as e:
-            return f"Error checking: {str(e)}"
+            return f"Error checking: {str(e)}", []
 
-    def send_email_alert(self, company, changes):
-        """Send email notification (basic implementation)"""
-        # You'll need to configure your email settings
-        # This is a template - implement with your actual email service
-        pass
+
+def display_job_postings(company, jobs):
+    """Display job postings with dropdown for top 5 and expandable section for rest"""
+    if not jobs:
+        st.info("No job postings found")
+        return
+
+    st.subheader(f"Job Postings for {company}")
+
+    # Convert jobs to list of dicts if they're JobPosting objects
+    job_dicts = []
+    for job in jobs:
+        if hasattr(job, "to_dict"):
+            job_dicts.append(job.to_dict())
+        else:
+            job_dicts.append(job)
+
+    # Display top 5 in a dropdown
+    top_5 = job_dicts[:5]
+    remaining = job_dicts[5:]
+
+    st.write(f"**Top 5 Recent Postings:**")
+
+    for i, job in enumerate(top_5, 1):
+        with st.expander(f"{i}. {job.get('title', 'No title')}", expanded=False):
+            col1, col2 = st.columns([3, 1])
+            with col1:
+                st.write(f"**Title:** {job.get('title', 'N/A')}")
+                st.write(f"**Department:** {job.get('department', 'N/A')}")
+                st.write(f"**Location:** {job.get('location', 'N/A')}")
+                st.write(f"**Date Posted:** {job.get('date_posted', 'couldn\'t find')}")
+            with col2:
+                if job.get("link"):
+                    st.markdown(f"[Apply Here]({job['link']})", unsafe_allow_html=True)
+
+    # Display remaining jobs in a collapsed section
+    if remaining:
+        with st.expander(f"Show all {len(remaining)} more postings"):
+            for i, job in enumerate(remaining, 6):
+                st.write(f"**{i}. {job.get('title', 'No title')}**")
+                st.write(f"   Location: {job.get('location', 'N/A')}")
+                st.write(f"   Date: {job.get('date_posted', 'couldn\'t find')}")
+                if job.get("link"):
+                    st.markdown(f"   [Link]({job['link']})")
+                st.write("---")
 
 
 def main():
@@ -106,17 +292,17 @@ def main():
     # Add new company form
     with st.sidebar.expander("Add New Company"):
         with st.form("add_company"):
-            company = st.text_input("Company Name")
+            company = st.text_input("Company Name*")
             industry = st.text_input("Industry")
             alumni_advocate = st.selectbox("Alumni Advocate", ["", "Y", "N"])
             motivation = st.slider("Motivation (1-5)", 1, 5, 3)
             linkedin_alumni = st.text_input("LinkedIn Alumni Contact")
             non_alumni_linkedin = st.text_input("Non-Alumni LinkedIn Contact")
             notes = st.text_area("Notes")
-            url = st.text_input("Career Page URL")
+            url = st.text_input("Career Page URL*")
 
             if st.form_submit_button("Add Company"):
-                if company:
+                if company and url:
                     new_company = {
                         "Company": company,
                         "Industry": industry,
@@ -129,20 +315,29 @@ def main():
                         "URL": url,
                         "Last_Checked": "",
                         "Status": "Not checked yet",
+                        "Total_Jobs_Found": 0,
                     }
                     monitor.add_company(new_company)
                     st.success(f"Added {company} to tracker!")
                 else:
-                    st.error("Please enter a company name")
+                    st.error("Please enter company name and URL")
 
     # Main display area
     st.header("Company Tracker")
 
-    # Display current data
     if not monitor.df.empty:
-        # Make dataframe editable
+        # Display editable table
         edited_df = st.data_editor(
-            monitor.df, use_container_width=True, hide_index=True, num_rows="dynamic"
+            monitor.df,
+            use_container_width=True,
+            hide_index=True,
+            num_rows="dynamic",
+            column_config={
+                "URL": st.column_config.LinkColumn(),
+                "Total_Jobs_Found": st.column_config.NumberColumn(
+                    help="Number of job postings found"
+                ),
+            },
         )
 
         # Save edits
@@ -151,9 +346,9 @@ def main():
             monitor.save_data()
             st.success("Changes saved!")
 
-        # Check for updates
-        st.header("Check for Updates")
-        col1, col2 = st.columns([3, 1])
+        # Job checking section
+        st.header("Check for Job Postings")
+        col1, col2, col3 = st.columns([2, 1, 1])
 
         with col1:
             selected_company = st.selectbox(
@@ -161,37 +356,48 @@ def main():
             )
 
         with col2:
-            if st.button("Check Now", type="primary"):
-                with st.spinner(f"Checking {selected_company}..."):
-                    result = monitor.check_job_updates(selected_company)
-                    st.info(f"**{selected_company}**: {result}")
+            if st.button("Check Jobs", type="primary"):
+                with st.spinner(f"Scanning {selected_company} career page..."):
+                    status, jobs = monitor.check_job_updates(selected_company)
+                    if jobs:
+                        st.success(f"Found {len(jobs)} job postings!")
+                    else:
+                        st.warning(status)
 
-        # Bulk check all companies
-        if st.button("Check All Companies"):
-            progress_bar = st.progress(0)
-            status_text = st.empty()
+        with col3:
+            if st.button("Check All Companies"):
+                progress_bar = st.progress(0)
+                status_text = st.empty()
 
-            for i, company in enumerate(monitor.df["Company"].tolist()):
-                status_text.text(f"Checking {company}...")
-                monitor.check_job_updates(company)
-                progress_bar.progress((i + 1) / len(monitor.df))
-                time.sleep(1)  # Be respectful to servers
+                for i, company in enumerate(monitor.df["Company"].tolist()):
+                    status_text.text(f"Checking {company}...")
+                    monitor.check_job_updates(company)
+                    progress_bar.progress((i + 1) / len(monitor.df))
+                    time.sleep(2)  # Be respectful to servers
 
-            status_text.text("Complete!")
-            st.rerun()
+                status_text.text("Complete!")
+                st.rerun()
+
+        # Display job postings for selected company
+        if selected_company in monitor.job_postings:
+            display_job_postings(
+                selected_company, monitor.job_postings[selected_company]
+            )
+
+        # Statistics
+        st.sidebar.header("Statistics")
+        total_companies = len(monitor.df)
+        high_motivation = len(monitor.df[monitor.df["Motivation"] >= 4])
+        total_jobs = monitor.df["Total_Jobs_Found"].sum()
+
+        st.sidebar.metric("Total Companies", total_companies)
+        st.sidebar.metric("High Motivation (4-5)", high_motivation)
+        st.sidebar.metric("Total Jobs Found", int(total_jobs))
 
     else:
         st.info(
             "No companies added yet. Use the sidebar to add your first target company."
         )
-
-    # Statistics
-    if not monitor.df.empty:
-        st.sidebar.header("Statistics")
-        total_companies = len(monitor.df)
-        high_motivation = len(monitor.df[monitor.df["Motivation"] >= 4])
-        st.sidebar.metric("Total Companies", total_companies)
-        st.sidebar.metric("High Motivation (4-5)", high_motivation)
 
 
 if __name__ == "__main__":
